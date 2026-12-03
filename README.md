@@ -1,92 +1,131 @@
-# PII-AGENT v003 — spatial-multimodal upgrade (no OCR, no REPL)
+# PII-RM Agent
+**Offline CPU-Driven PII Pseudo-Anonymization Engine & Local Encrypted Vault**
 
-Scaffolded strictly on the clean, REPL-free v002 codebase. QATNN becomes a
-Spatial & Multimodal VLM for complex PDF CVs (scanned + image-heavy layouts)
-with a hard constraint: **ZERO OCR** — no Tesseract, no OpenCV, no external
-OCR engine anywhere in the build.
+[![Theoretical Architecture](https://img.shields.io/badge/Base_Architecture-QATNN--HFP-blue)](https://github.com/eDurphy/QATNN-HFP)
+[![Execution](https://img.shields.io/badge/Execution-100%25_Local_CPU-green)](#architecture--data-flow)
+[![Stack](https://img.shields.io/badge/Stack-ANSI_C_%2B_.NET_8-purple)](#tech-stack)
+[![Encryption](https://img.shields.io/badge/Crypto-PBKDF2_%2B_AES--256--GCM-orange)](#security--encryption-model)
 
-## What changed vs v002
+**PII-RM Agent** is an offline, local-first CLI/desktop tool designed to strip Personally Identifiable Information (PII) from native European CVs (Europass and custom layouts) without sending a single byte over the network.
 
-- **Image decoding (Directive 1):** vendored single-header `stb_image.h`
-  (public domain, v2.30) in `src/pii/`; the ONLY `STB_IMAGE_IMPLEMENTATION`
-  TU is `src/pii/pii_img.c` (`pii_img_decode()`: JPEG/PNG/BMP/GIF via stb,
-  raw RGB/gray fallback; JPXDecode/JBIG2 recorded as unsupported WITHOUT
-  failing the document).
-- **Spatial PDF parser (Directive 2):** `pii_pdf.c` reads the page as a 2D
-  canvas — text-show ops tracked through Tm/Td/TF/cm into per-span
-  normalized boxes (0..1000, top-left origin, 1-based pages); image XObjects
-  (DCTDecode/FlateDecode/…) decoded via `pii_img` and placed per page.
-  New model: `PiiDoc/PiiPage/PiiSpan/PiiImage/PiiBBox` (`pii_pdf.h`).
-  Legacy `pii_pdf_extract_text` / `pii_pdf_write_text` are KEPT byte-stable
-  (CLI, PII.cmd, selftest unaffected).
-- **Multimodal embeddings (Directive 3):** `src/eng/nn_spatial.h` —
-  16x16 vision patches flattened (768 u8) and projected integer-only into
-  the embedding space; 2D coordinate embeddings from quantized grid tables
-  (no float in the inference path); text hash-tokens + spatial + visual
-  fused in the same Q16.15 latent space. `qatnn_core.c` gains
-  `qat_spatial_bias_add()` / `qat_patch_token()` (integer-only, paper
-  forward contract untouched).
-- **Hybrid forward (Directive 4):** `infer_ctx.c::eng_infer_run_document()`
-  routes structured docs (text + boxes + patches) through the LOADED
-  I-chunk trits (paper sec-4 shape + SiLUNS r7 probe) fused with the
-  visual-context salience; enabled per-TU via `PII_HYBRID_SPATIAL` in
-  `eng_infer_tu.c` / `eng_train_tu.c`. Training sees layout through
-  `[ZONE:HEADER]` / `[ZONE:PHOTO]` markers injected by `pii_train.c`
-  staging (`PII_HYBRID_TRAIN`); scanned pages stage an image inventory
-  instead of being skipped.
-- **Spatial vault & redaction (Directive 5):** vault payload is now v2 —
-  each entry optionally carries `"box":[x0,y0,x1,y1,page]` (v1 payloads
-  still parse). `mask` on text-layer PDFs writes the output via
-  `pii_pdf_write_redacted()`: spans replayed at recorded positions with
-  every identified zone painted BLACK. CLI args, `PII.cmd` (interactive
-  menu, identical to v002) and the `pii-agent.exe` / `pii-agent-flash.exe`
-  split are UNCHANGED.
-- **Build (Directive 6):** `build.cmd` links the new `pii_img.c`; patch
-  projection is integer-only in-header + two `qatnn_core.c` helpers, so NO
-  new link dependencies (stb is header-only; `-lz -lm -lpsapi` as v002).
+Built as an applied text-only derivative of **[QATNN-HFP](https://github.com/eDurphy/QATNN-HFP)** (*Quantized Adaptive Trainer Neural Network – Hybrid Fixed-Point*), it combines deterministic regular expressions with a pure-C ternary neural NER model (`RWKV-6` + `SiLUNS`) to generate clean, zero-metadata pseudo-anonymous PDFs tagged with a random candidate ID, while keeping the encrypted entity mapping strictly isolated on the HR workstation.
 
-## Known scaffolding limits (honest)
+---
 
-1. Text-position tracking is glyph-run approximate (0.5em advance, no TJ
-   kerning walk, no rotated-text matrices) — boxes are redaction-grade,
-   not typographic-grade.
-2. Image placement uses page attribution (nearest preceding `/Type/Page`)
-   with a full-page fallback box, not the exact `cm … Do` transform.
-3. `mask` on **scanned-only** PDFs (images, no text layer) FAILS CLOSED:
-   decoding works, but pixel-level PII localization needs the trained VLM
-   head — train on text-layer CVs first (zone markers carry the signal),
-   then re-run mask. No vault entry is created on this path.
-4. The learned 768→D visual projection matrix is a reserved hook
-   (`mm_patch_project` documents the call shape); the statistic projection
-   ships as the integer-only baseline.
+## Key Features
 
-## Binaries (both `-static`; weights external, never hardcoded)
+* **100% Offline & Zero External APIs:** All parsing, neural inference, PDF generation, and cryptographic operations execute locally on standard consumer CPUs without GPU dependencies.
+* **Hybrid Detection Pipeline (Regex + QATNN-HFP):**
+  * **Deterministic Regex:** Captures structured identifiers (`email`, `phone`, `URL`, `IBAN`, Italian `Codice Fiscale`).
+  * **Contextual Ternary NER (`QATNN-HFP` in C):** Identifies unstructured PII (`first/last name`, `street address`, `date of birth`, `online handles`) while filtering false positives (e.g., institutions containing proper names such as *"Politecnico di Milano"* or *"Università Luigi Bocconi"*).
+* **Consistent Placeholder Substitution:** Replaces detected entities with numbered placeholders (`[NOME_1]`, `[EMAIL_1]`, `[INDIRIZZO_1]`, etc.) across the entire document without altering skills, job titles, dates, or educational qualifications.
+* **Clean Output PDF (Zero Leakage):** Generates a brand-new text-only PDF from scratch containing only the anonymized text and a unique random candidate ID (e.g., `ID: 7F3A`), stripping all embedded photos, images, and PDF metadata.
+* **Zero-Knowledge Local Vault & `Decrypter`:** Stores the `Candidate ID -> Original PII` mapping exclusively inside a local encrypted vault on the HR machine—never inside the exported PDF. Authorized operators can restore original values via the built-in **Decrypter** module using the candidate ID and external passphrase.
 
-- `bin/pii-agent-flash.exe` — `mask/unmask/purge/selftest` + hybrid
-  spatial-visual forward (`PII_HYBRID_SPATIAL`); train compiled OUT.
-- `bin/pii-agent.exe` — same four + `train <path> [X]` with
-  spatial-aware staging (`PII_HYBRID_TRAIN`); I+S.
+---
 
-```
-PII.cmd                        :: interactive menu (unchanged from v002)
-train "dir_path/file_path" [X] :: X omitted/0/inf = infinite until Ctrl+C
+## Architecture & Data Flow
+
+```text
+[HR WORKSTATION — 100% LOCAL OFFLINE EXECUTION]
+
+  1. INPUT: Original CV (.pdf, native text)
+        │
+        ▼
+  2. PARSING: Structured text extraction (images & metadata discarded)
+        │
+        ▼
+  3. HYBRID DETECTION: Deterministic Regex + QATNN-HFP Engine (ANSI C)
+        │
+        ├──────────────────────────────────┐
+        ▼                                  ▼
+  4a. CLEAN OUTPUT PDF               4b. LOCAL ENCRYPTED VAULT
+  • Anonymized text + labels         • Mapping: ID_7F3A -> { [NOME_1]: ... }
+  • Candidate ID header (e.g. 7F3A)  • KDF: PBKDF2-HMAC-SHA256 (>= 600k iter.)
+  • Zero images, zero metadata       • Cipher: AES-256-GCM (.NET stdlib)
+        │                                  │
+        ▼                                  ▼
+  Safe Export to Screening / HR      5. DECRYPTER MODULE (CLI)
+                                     Candidate ID + Vault + Passphrase -> Clear Text
 ```
 
-## Layout (new files marked +)
+---
 
+## Neural Engine Specification (`QATNN-HFP`)
+
+PII-RM Agent runs a domain-specific, text-only instance of **[QATNN-HFP](https://github.com/eDurphy/QATNN-HFP)**:
+
+| Parameter | Specification |
+| :--- | :--- |
+| **Backbone** | Linear recurrence **RWKV-6 (Finch)** + Pre-Norm + SwiGLU |
+| **Quantization Regime** | Ternary active weights `{-1, 0, +1}` (**1.625-bit** block-packed) |
+| **Arithmetic Contract** | Hybrid Fixed-Point (`Q16.15`, `Q4.11`, `UQ0.16`, `UQ4.12`); FP32 confined strictly to `RMSNorm`, recurrent state, and terminal loss |
+| **Activation** | **SiLUNS** (division-free piecewise bit-shift SiLU approximation in `Q16.15`) |
+| **Tokenizer** | Byte-level BPE (`V = 1024`: 256 base bytes + 768 merges) |
+| **Runtime** | Pure **ANSI C / C99** native core invoked by **.NET (C#)** |
+| **Training Corpus** | **100% synthetic CV dataset** (zero real personal CVs used) with hard-negative institution names |
+| **Evaluation Target** | **Recall $\ge 95\%$** (prioritizing zero leaked PII) and **Precision $\ge 85\%$** |
+
+---
+
+## Security & Encryption Model
+
+* **Separation of Data & Ciphertext:** The exported PDF never embeds encrypted payloads or metadata. Even if an anonymized CV is shared externally, there is no ciphertext attached to brute-force offline.
+* **Standard .NET Cryptography (No Custom Primitives):**
+  * **Key Derivation:** `PBKDF2-HMAC-SHA256` (`System.Security.Cryptography.Rfc2898DeriveBytes`, $\ge 600,000$ iterations + random 128/256-bit Salt) or `Argon2id`.
+  * **Authenticated Encryption:** `AES-256-GCM` (`System.Security.Cryptography.AesGcm`) with a unique random 96-bit Nonce and 128-bit authentication tag.
+* **Passphrase Policy:** Passphrases are never stored or logged. If the passphrase is lost, the vault entry cannot be recovered and the original CV must be re-processed.
+
+---
+
+## CLI Workflow (MVP)
+
+```bash
+# 1. Anonymize a CV and store the encrypted mapping in the local vault
+piirm anonymize --input ./cv_candidato.pdf --out-dir ./output --vault ./hr_vault.bin
+
+# Output:
+# [OK] Generated clean PDF: ./output/CV_7F3A_anon.pdf (Candidate ID: 7F3A)
+# [OK] Encrypted mapping saved to ./hr_vault.bin (AES-256-GCM)
+
+# 2. Restore original PII values from the local vault using Candidate ID + Passphrase
+piirm decrypt --id 7F3A --vault ./hr_vault.bin
+
+# 3. Evaluate Precision / Recall / F1 on the synthetic benchmark dataset
+piirm eval --dataset ./data/synthetic_test.jsonl --model ./weights/qatnn_pii.bin
 ```
-v003/
-  PII.cmd                 interactive launcher (IDENTICAL to v002)
-  build.cmd               + pii_img.c, spatial flags
-  src/pii/stb_image.h   + vendored single-header decoder (public domain)
-  src/pii/pii_img.[hc]  + stb wrapper (only IMPLEMENTATION TU)
-  src/pii/pii_pdf.[hc]    SPATIAL parser + redaction writer (legacy kept)
-  src/pii/pii_mask.[hc]   vault entries + optional 2D boxes (JSON v2, v1 reads)
-  src/pii/pii_agent.c     spatial mask (attribute boxes, blackout, fail-closed)
-  src/pii/pii_train.c     zone-marker staging + scanned inventory
-  src/eng/nn_spatial.h  + patch projection / coord embeds / zone classifier
-  src/eng/infer_ctx.c     + eng_infer_run_document hybrid forward
-  src/eng/eng_*_tu.c      + PII_HYBRID_SPATIAL(/TRAIN) routing flags
-  src/core/qatnn.[hc]     + qat_spatial_bias_add / qat_patch_token
-  data/weights/           I_*.bin + S_*.bin seed (external, mutable by train)
+
+---
+
+## Repository Structure
+
+```text
+PII-RM-Agent/
+├── engine/                 # Pure ANSI C / C99 QATNN-HFP inference & training core
+├── src/                    # .NET (C#) CLI, PDF parser/builder, Regex & AES-256-GCM vault
+├── dataset-gen/            # 100% synthetic Europass CV & hard-negative generator
+├── docs/                   # Project plan & technical documentation
+├── LICENSE
+└── README.md
 ```
+
+---
+
+## Tech Stack
+
+* **Inference & Training Engine:** C (C99) — multiplier-free integer matrix traversal
+* **Orchestrator, PDF Pipeline & Crypto:** .NET 8 / C# (`AesGcm`, `Rfc2898DeriveBytes`)
+* **Related Theoretical Repository:** [eDurphy/QATNN-HFP](https://github.com/eDurphy/QATNN-HFP)
+
+---
+
+## Project Governance & Authors
+
+* **Otello Zilli** — Project Management, `QATNN-HFP` C Engine, PDF Parsing & Cryptography
+* **Fabian Shkina** — System Design, Synthetic Dataset Generation, Output Pipeline & `Decrypter` CLI/UI
+
+---
+
+## License
+
+This project is released under the terms specified in the [LICENSE](LICENSE) file.
